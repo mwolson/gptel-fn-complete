@@ -20,7 +20,19 @@ For syntax sanity after editing the package file, run:
 emacs -Q --batch --eval '(progn (with-temp-buffer (insert-file-contents "gptel-fn-complete.el") (check-parens)))'
 ```
 
-The GitHub workflow runs Melpazoid packaging checks on push and pull request.
+The GitHub workflow (`.github/workflows/ci.yml`) runs strict byte-compilation,
+native Melpazoid checks (without Docker), and a `melpa/package-build` install
+check across Emacs 29.1 and 31.1.
+
+## PR screenshots
+
+User-facing Emacs changes count as UI changes and should include screenshots in
+the PR description (uploaded via `gh-pr-screenshot` and inlined under
+`## Screenshots`), covering affected states such as `*Warnings*` buffers,
+interactive diffs/completions, or `M-x customize-option` buffers. On
+Cairo-enabled GUI Emacs, capture crisp PNGs under `tmp/` (untracked) using
+`(x-export-frames (selected-frame) 'png)` after `(message nil)` and
+`(redisplay t)`.
 
 ## Releasing
 
