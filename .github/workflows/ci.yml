@@ -1,0 +1,125 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint-and-package:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        emacs-version: ["29.1", "31.1"]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up Emacs ${{ matrix.emacs-version }}
+        uses: purcell/setup-emacs@master
+        with:
+          version: ${{ matrix.emacs-version }}
+      - name: Verify Emacs
+        run: emacs --version
+      - name: Cache ELPA lint packages
+        uses: actions/cache@v4
+        with:
+          path: tmp/package-lint-elpa
+          key: elpa-${{ runner.arch }}-emacs-${{ matrix.emacs-version }}-v1
+      - name: Fetch pinned MELPA tooling
+        run: |
+          mkdir -p "$RUNNER_TEMP/melpa/package-build" "$RUNNER_TEMP/melpazoid"
+          git -C "$RUNNER_TEMP/melpa/package-build" init -q
+          git -C "$RUNNER_TEMP/melpa/package-build" fetch -q --depth=1 \
+            https://github.com/melpa/package-build.git \
+            b83594479a4e805d80986a277aa38e96fe058a1c
+          git -C "$RUNNER_TEMP/melpa/package-build" checkout -q FETCH_HEAD
+
+          git -C "$RUNNER_TEMP/melpazoid" init -q
+          git -C "$RUNNER_TEMP/melpazoid" fetch -q --depth=1 \
+            https://github.com/riscy/melpazoid.git \
+            154decb03995999d665d18fbb30e975fec1cec05
+          git -C "$RUNNER_TEMP/melpazoid" checkout -q FETCH_HEAD
+      - name: Install ELPA dependencies and run native checks
+        env:
+          MELPA_ROOT: ${{ runner.temp }}/melpa
+          MELPAZOID_DIR: ${{ runner.temp }}/melpazoid
+          SNAPSHOT_REPO: ${{ runner.temp }}/snapshot-repo
+        run: |
+          rm -rf "$SNAPSHOT_REPO"
+          mkdir -p "$SNAPSHOT_REPO"
+          tar --exclude='./.git' --exclude='./tmp' -cf - . | tar -C "$SNAPSHOT_REPO" -xf -
+          git -C "$SNAPSHOT_REPO" init -q
+          git -C "$SNAPSHOT_REPO" config user.email "ci@example.invalid"
+          git -C "$SNAPSHOT_REPO" config user.name "ci"
+          git -C "$SNAPSHOT_REPO" add -A
+          git -C "$SNAPSHOT_REPO" commit -qm "snapshot"
+
+          emacs -Q --batch --eval '(progn
+            (require (quote package))
+            (require (quote checkdoc))
+            (let* ((topdir (expand-file-name default-directory))
+                   (snapshot-repo (expand-file-name (getenv "SNAPSHOT_REPO")))
+                   (elpa-dir (expand-file-name "tmp/package-lint-elpa" topdir))
+                   (work-dir (make-temp-file "gptel-fn-check-" t))
+                   (emacs-home (file-name-as-directory (expand-file-name ".emacs-home" work-dir))))
+              (unwind-protect
+                  (progn
+                    (make-directory elpa-dir t)
+                    (make-directory emacs-home t)
+                    (make-symbolic-link elpa-dir (expand-file-name "elpa" emacs-home))
+                    (setq user-emacs-directory emacs-home
+                          package-user-dir elpa-dir
+                          package-archives (quote (("gnu" . "https://elpa.gnu.org/packages/")
+                                                   ("nongnu" . "https://elpa.nongnu.org/nongnu/")
+                                                   ("melpa" . "https://melpa.org/packages/"))))
+                    (package-initialize)
+                    (unless (and (package-installed-p (quote gptel))
+                                 (package-installed-p (quote package-lint))
+                                 (package-installed-p (quote pkg-info)))
+                      (package-refresh-contents)
+                      (dolist (pkg (quote (gptel package-lint pkg-info)))
+                        (unless (package-installed-p pkg)
+                          (package-install pkg))))
+                    ;; 1. Strict byte-compile in isolated work-dir
+                    (copy-file (expand-file-name "gptel-fn-complete.el" topdir)
+                               (expand-file-name "gptel-fn-complete.el" work-dir))
+                    (let ((byte-compile-error-on-warn t))
+                      (unless (byte-compile-file (expand-file-name "gptel-fn-complete.el" work-dir))
+                        (error "Byte-compilation failed")))
+                    ;; 2. Native Melpazoid (byte-compile, package-lint, checkdoc, check-declare, misc)
+                    (setenv "PACKAGE_MAIN" "gptel-fn-complete.el")
+                    (let ((default-directory (file-name-as-directory work-dir)))
+                      (load (expand-file-name "melpazoid/melpazoid.el" (getenv "MELPAZOID_DIR")) nil t))
+                    ;; 3. MELPA package-build tarball & install check
+                    (add-to-list (quote load-path)
+                                 (expand-file-name "package-build" (getenv "MELPA_ROOT")))
+                    (require (quote package-build))
+                    (let* ((pkg-tmp (expand-file-name "pkg-build" work-dir))
+                           (recipes-dir (expand-file-name "recipes" pkg-tmp))
+                           (archive-dir (expand-file-name "packages" pkg-tmp))
+                           (build-dir (expand-file-name "build" pkg-tmp)))
+                      (dolist (d (list recipes-dir archive-dir build-dir))
+                        (make-directory d t))
+                      (with-temp-file (expand-file-name "gptel-fn-complete" recipes-dir)
+                        (prin1 (list (quote gptel-fn-complete) :fetcher (quote git) :url snapshot-repo)
+                               (current-buffer))
+                        (terpri (current-buffer)))
+                      (setq package-build-working-dir build-dir
+                            package-build-recipes-dir recipes-dir
+                            package-build-archive-dir archive-dir
+                            package-build--inhibit-cleanup t)
+                      (let ((rcp (package-recipe-lookup "gptel-fn-complete")))
+                        (package-build--fetch rcp)
+                        (package-build--select-version rcp)
+                        (package-build--package rcp))
+                      (let ((pkg-file (car (directory-files archive-dir t "^gptel-fn-complete-.*\\.\\(el\\|tar\\)$"))))
+                        (unless pkg-file
+                          (error "No package artifact produced in %s" archive-dir))
+                        (package-install-file pkg-file))))
+                (delete-directory work-dir t))))'
