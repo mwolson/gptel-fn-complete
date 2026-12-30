@@ -49,11 +49,22 @@ jobs:
         env:
           MELPA_ROOT: ${{ runner.temp }}/melpa
           MELPAZOID_DIR: ${{ runner.temp }}/melpazoid
+          SNAPSHOT_REPO: ${{ runner.temp }}/snapshot-repo
         run: |
+          rm -rf "$SNAPSHOT_REPO"
+          mkdir -p "$SNAPSHOT_REPO"
+          tar --exclude='./.git' --exclude='./tmp' -cf - . | tar -C "$SNAPSHOT_REPO" -xf -
+          git -C "$SNAPSHOT_REPO" init -q
+          git -C "$SNAPSHOT_REPO" config user.email "ci@example.invalid"
+          git -C "$SNAPSHOT_REPO" config user.name "ci"
+          git -C "$SNAPSHOT_REPO" add -A
+          git -C "$SNAPSHOT_REPO" commit -qm "snapshot"
+
           emacs -Q --batch --eval '(progn
             (require (quote package))
             (require (quote checkdoc))
             (let* ((topdir (expand-file-name default-directory))
+                   (snapshot-repo (expand-file-name (getenv "SNAPSHOT_REPO")))
                    (elpa-dir (expand-file-name "tmp/package-lint-elpa" topdir))
                    (work-dir (make-temp-file "gptel-fn-check-" t))
                    (emacs-home (file-name-as-directory (expand-file-name ".emacs-home" work-dir))))
@@ -96,7 +107,7 @@ jobs:
                       (dolist (d (list recipes-dir archive-dir build-dir))
                         (make-directory d t))
                       (with-temp-file (expand-file-name "gptel-fn-complete" recipes-dir)
-                        (prin1 (list (quote gptel-fn-complete) :fetcher (quote git) :url topdir)
+                        (prin1 (list (quote gptel-fn-complete) :fetcher (quote git) :url snapshot-repo)
                                (current-buffer))
                         (terpri (current-buffer)))
                       (setq package-build-working-dir build-dir
